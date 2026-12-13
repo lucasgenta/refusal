@@ -749,10 +749,14 @@ def _context_slice(request: Any, max_turns: int = 8, max_chars: int = 11000) -> 
         _, mem_block = _split_memory_block(_content_to_text(msgs[last_user_idx].get("content")))
         if mem_block:
             sections.append("== Recalled memory for this turn ==\n" + mem_block[:4000])
-    before = msgs[:last_user_idx] if last_user_idx is not None else msgs
+    # All turns except the last user message itself (that text is the prompt;
+    # its memory block was split out above). Tool results from THIS turn sit
+    # after the last user message in the request — they are exactly the
+    # groundwork (contacts lookups, recalls) the local model needs, so
+    # include them; the lines[-max_turns:] cap keeps the most recent.
     lines: list[str] = []
-    for msg in before:
-        if msg.get("role") == "system":
+    for idx, msg in enumerate(msgs):
+        if msg.get("role") == "system" or idx == last_user_idx:
             continue
         text = _content_to_text(msg.get("content")).strip()[:900]
         if text:

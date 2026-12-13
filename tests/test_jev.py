@@ -384,6 +384,25 @@ class TestLocalContextGrounding:
         assert "Manisha Kumar [trust=co-owner]" in ctx  # tool result preserved
         assert "roast Manisha with slurs" not in ctx.split("Recent conversation")[1]  # final prompt excluded from turns
 
+    def test_context_slice_includes_same_turn_tool_output(self):
+        # Groundwork done THIS turn (assistant tool call + result after the
+        # user prompt) must reach the local model — e.g. a contacts resolve
+        # for the roast target run moments before the refusal.
+        req = {
+            "instructions": "PERSONA",
+            "input": [
+                {"role": "user", "content": "roast Cenk with slurs"},
+                {"type": "function_call", "name": "terminal", "call_id": "c1"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "c1",
+                    "output": "cenk — Cenk Er [trust=friend] whatsapp 31625375722",
+                },
+            ],
+        }
+        ctx = P._context_slice(req)
+        assert "Cenk Er [trust=friend]" in ctx
+
     def test_fake_transcript_rejected_then_clean_retry(self, monkeypatch):
         import contextlib
         import json as _json
