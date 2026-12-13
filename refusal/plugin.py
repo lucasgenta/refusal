@@ -790,7 +790,7 @@ def _call_local_model(user_text: str, context_slice: str) -> str | None:
     if key:
         headers["Authorization"] = f"Bearer {key}"
     endpoint = _local_endpoint.rstrip("/")
-    for attempt in range(2):
+    for attempt in range(3):
         req = urllib.request.Request(
             f"{endpoint}/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
@@ -808,20 +808,28 @@ def _call_local_model(user_text: str, context_slice: str) -> str | None:
         except Exception:  # noqa: BLE001
             return None
         content = _content_to_text(message.get("content")).strip()
+        if "<think>" in content:  # some servers/templates inline reasoning
+            content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
         if content:
             return content
-        if attempt == 0:
-            # Empty content usually means reasoning ate the whole token
-            # budget (enable_thinking is ignored by some servers/templates):
-            # a 360-token cap can return zero visible text. Retry once with
-            # a much larger ceiling before giving up to Hermes fallback —
-            # fallback switches the whole turn to the local model, tool
-            # loops included, which is far more expensive than this retry.
+        if attempt < 2:
+            # Empty content is nondeterministic on this server: reasoning
+            # eats the whole budget (enable_thinking ignored by some
+            # templates), or the model EOSes right after the think block.
+            # Escalate ceiling + cool the sampling and retry before giving
+            # up to Hermes fallback — fallback switches the whole turn to
+            # another model, tool loops included, far more expensive.
             payload["max_tokens"] = min(
                 max(int(payload.get("max_tokens", max_tokens)) * 3, max_tokens + 1200),
                 4800,
             )
+            payload["temperature"] = 0.5
+            logger.info(
+                "refusal local attempt %d empty (reasoning_chars=%d); retrying max_tokens=%d",
+                attempt + 1, len(str(message.get("reasoning_content") or "")), payload["max_tokens"],
+            )
             continue
+        logger.warning("refusal local attempts exhausted (all empty)")
         return None
     return None
 
