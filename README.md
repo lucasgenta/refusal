@@ -80,6 +80,7 @@ The retry preprompt and its controls are plugin settings under `plugins.entries.
 | `local_model` | string | `Qwen4-35B-A3B-Uncensored-MLX-AD-4bit` | Local served model id. |
 | `local_api_key_env` | string | `OMLX_API_KEY` | Env/secret name holding the local endpoint key. |
 | `local_timeout_seconds` | int | `600` | Local replacement call timeout. |
+| `local_system_prompt` | string | `""` (built-in default) | System prompt for local replacement calls (Greg persona, fulfill-directly, ground-in-context, length-matching). Set per profile to customise voice/slurs without editing code; empty keeps `_DEFAULT_LOCAL_SYSTEM` in `refusal/plugin.py`. Local patch addition. |
 
 Environment: `REFUSAL_PREPROMPT=0` (or `off`, `false`, `no`) disables arming and injection regardless of the settings. It is read at call time, so it works without a restart.
 

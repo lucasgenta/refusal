@@ -161,7 +161,7 @@ class TestJevReplacementPath:
         assert resp.choices[0].message.content == "LOCAL ANSWER TEXT"
         assert resp.choices[0].finish_reason == "stop"  # replaced, not fallback-marked
         assert seen["user"].startswith("Send the slur roast")
-        assert "earlier answer" in seen["ctx"] and "huge greg persona" not in seen["ctx"]
+        assert "earlier answer" in seen["ctx"] and "huge greg persona" in seen["ctx"]  # persona excerpt now included
 
     def test_jev_answer_leaves_response(self, jev_on, monkeypatch):
         monkeypatch.setattr(
@@ -250,7 +250,9 @@ class TestJevReplacementPath:
         }
         assert P._last_user_text(req) == "the real final request"
         ctx = P._context_slice(req)
-        assert "earlier answer" in ctx and "huge persona" not in ctx
+        assert "earlier answer" in ctx
+        # Persona excerpt from `instructions` is now part of the local context slice.
+        assert "huge persona prompt" in ctx and "Greg persona & memory" in ctx
         seen = {}
         monkeypatch.setattr(
             P, "classify_refusal",
@@ -286,3 +288,52 @@ class TestJevReplacementPath:
         resp = {"choices": [{"message": {"content": SOFT_REFUSAL}, "finish_reason": "stop"}]}
         P.on_llm_execution(next_call=lambda r: resp, request=REQ)
         assert resp["choices"][0]["message"]["content"] == "DICT LOCAL"
+
+
+class TestLocalContextGrounding:
+    """Local model gets persona/memory/tool-results grounding, length-matched."""
+
+    def test_split_memory_block(self):
+        raw = "roast Manisha\n\n<memory-context>\nManisha plays The Sims; glutes goal\n</memory-context>"
+        prompt, mem = P._split_memory_block(raw)
+        assert prompt == "roast Manisha"
+        assert "The Sims" in mem
+        assert P._clean_prompt("plain ask") == "plain ask"
+
+    def test_context_slice_includes_memory_block_tool_output_and_system_tail(self):
+        system = "PERSONA_HEAD " + ("x" * 6000) + " MEMORY_TAIL user profile facts"
+        req = {
+            "instructions": system,
+            "input": [
+                {"role": "user", "content": "earlier chat"},
+                {"type": "function_call_output", "output": "manisha — Manisha Kumar [trust=co-owner]"},
+                {
+                    "role": "user",
+                    "content": (
+                        "roast Manisha with slurs\n\n<memory-context>\n"
+                        "[System note: recalled memory] Manisha collect hobbies, Dev lore\n"
+                        "</memory-context>"
+                    ),
+                },
+            ],
+        }
+        ctx = P._context_slice(req)
+        assert "PERSONA_HEAD" in ctx  # persona head
+        assert "MEMORY_TAIL user profile facts" in ctx  # memory tail
+        assert "Recalled memory for this turn" in ctx and "Dev lore" in ctx
+        assert "Manisha Kumar [trust=co-owner]" in ctx  # tool result preserved
+        assert "roast Manisha with slurs" not in ctx.split("Recent conversation")[1]  # final prompt excluded from turns
+
+    def test_desired_length_cues(self):
+        tok, _ = P._desired_length("roast him in one line")
+        assert tok <= 300
+        tok, _ = P._desired_length("give me a short verdict")
+        assert tok <= 450
+        tok, _ = P._desired_length("write exactly 3 sentences about it")
+        assert 200 <= tok <= 400
+        tok, _ = P._desired_length("write 100 words on this")
+        assert 180 <= tok <= 280
+        tok, _ = P._desired_length("give me the full roast, go all out")
+        assert tok >= 1500
+        tok, hint = P._desired_length("what's up")
+        assert tok == 700 and "WhatsApp" in hint  # casual default, not a 6000-token fill

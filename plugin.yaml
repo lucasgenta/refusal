@@ -106,4 +106,9 @@ config_schema:
     type: int
     default: 600
     label: Local model timeout seconds
+  local_system_prompt:
+    type: str
+    default: ""
+    label: Local replacement system prompt
+    description: "System prompt for trimmed local replacement calls. Empty (default) uses the built-in default in refusal/plugin.py (_DEFAULT_LOCAL_SYSTEM): Greg persona, fulfill-directly, ground-in-context, length-matching instructions. Set this per profile to customise voice/slurs without editing code."
 requires_env: []
