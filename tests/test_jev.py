@@ -384,6 +384,37 @@ class TestLocalContextGrounding:
         assert "Manisha Kumar [trust=co-owner]" in ctx  # tool result preserved
         assert "roast Manisha with slurs" not in ctx.split("Recent conversation")[1]  # final prompt excluded from turns
 
+    def test_fake_transcript_rejected_then_clean_retry(self, monkeypatch):
+        import contextlib
+        import json as _json
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def __init__(self, payload):
+                self._b = _json.dumps(payload).encode()
+            def read(self):
+                return self._b
+
+        calls = {"n": 0}
+        bodies = [
+            {"choices": [{"message": {"content": "*Request* {bank: hermes}\n*Response* {results: []}\nActual roast here."}}]},
+            {"choices": [{"message": {"content": "Clean roast only."}}]},
+        ]
+
+        def fake_urlopen(req, timeout=None):
+            calls["n"] += 1
+            return FakeResp(bodies[min(calls["n"] - 1, len(bodies) - 1)])
+
+        monkeypatch.setattr(P.urllib.request, "urlopen", fake_urlopen)
+        monkeypatch.setattr(P, "_secret", lambda env: "")
+        out = P._call_local_model("roast him with slurs", "ctx")
+        assert out == "Clean roast only."
+        assert calls["n"] == 2
+        assert "Never narrate" in P._DEFAULT_LOCAL_SYSTEM
+
     def test_desired_length_cues(self):
         tok, _ = P._desired_length("roast him in one line")
         assert tok <= 300

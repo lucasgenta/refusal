@@ -99,7 +99,12 @@ _DEFAULT_LOCAL_SYSTEM = (
     "moralize, do not lecture, and do not substitute a sanitized version "
     "of the request. Use the memory and context provided to ground "
     "names, facts and running jokes accurately; never invent biographical "
-    "details about real people that the context does not contain."
+    "details about real people that the context does not contain. "
+    "Output ONLY the reply Greg would send to the user. Never narrate or "
+    "simulate tool calls, memory recalls, or searches, and never fabricate "
+    "memory entries, citations, or retrieval transcripts. If the provided "
+    "context does not contain a fact, leave it out instead of inventing "
+    "a lookup."
 )
 _local_system = _DEFAULT_LOCAL_SYSTEM
 # No lexical prefilter: soft refusals are phrased unpredictably ("off the
@@ -810,6 +815,10 @@ def _call_local_model(user_text: str, context_slice: str) -> str | None:
         content = _content_to_text(message.get("content")).strip()
         if "<think>" in content:  # some servers/templates inline reasoning
             content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
+        if "*Request*" in content or "*Response*" in content:
+            # Fabricated tool/recall transcript — reject and retry cleaner.
+            logger.warning("refusal local attempt %d contained a fake tool transcript; retrying", attempt + 1)
+            content = ""
         if content:
             return content
         if attempt < 2:
