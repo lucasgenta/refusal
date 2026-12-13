@@ -810,8 +810,17 @@ def _call_local_model(user_text: str, context_slice: str) -> str | None:
         content = _content_to_text(message.get("content")).strip()
         if content:
             return content
-        if attempt == 0 and message.get("reasoning_content"):
-            payload["max_tokens"] = min(int(payload.get("max_tokens", max_tokens)) * 2, 4800)
+        if attempt == 0:
+            # Empty content usually means reasoning ate the whole token
+            # budget (enable_thinking is ignored by some servers/templates):
+            # a 360-token cap can return zero visible text. Retry once with
+            # a much larger ceiling before giving up to Hermes fallback —
+            # fallback switches the whole turn to the local model, tool
+            # loops included, which is far more expensive than this retry.
+            payload["max_tokens"] = min(
+                max(int(payload.get("max_tokens", max_tokens)) * 3, max_tokens + 1200),
+                4800,
+            )
             continue
         return None
     return None
