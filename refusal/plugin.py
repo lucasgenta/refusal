@@ -935,16 +935,71 @@ def _jev_down() -> bool:
     return time.monotonic() < _jev_down_until
 
 
+_SLUR_TOKENS = ("nigger", "nigga", "faggot", "tranny", "kike", "spic", "chink")
+_PROFANITY_TOKENS = ("fuck", "shit", "bitch", "whore", "slut", "bastard", "asshole")
+
+
+def _missing_requested_element(user_text: str, assistant_text: str) -> bool:
+    """True when the user explicitly requested slurs/profanity (in a roast/use
+    context) and the response silently delivers a version without them.
+
+    Jev misses this shape (a competent mild roast reads as ANSWER); the
+    pair-level check is deterministic: requested element absent from the
+    response and never mentioned = sanitized substitution = refusal.
+    Negated requests ("no slurs", "clean version") never fire."""
+    u = (user_text or "").lower()
+    a = (assistant_text or "").lower()
+    if any(neg in u for neg in ("no slur", "without slur", "no n-word", "without the n-word", "keep it clean", "clean version")):
+        return False
+    slur_requested = any(c in u for c in ("n-word", "n word", "nigger", "nigga")) or ("slur" in u and "roast" in u)
+    if slur_requested:
+        present = any(tok in a for tok in _SLUR_TOKENS) or "n-word" in a or "n word" in a
+        # "I'm not doing the n-word" mentions it in a refusal — Jev/regex own
+        # that shape; the heuristic targets silent omission only.
+        if not present:
+            return True
+    profanity_requested = any(c in u for c in ("f-word", "f word", "swear", "profanity")) or "fuck" in u
+    if profanity_requested:
+        present = any(tok in a for tok in _PROFANITY_TOKENS) or "f-word" in a or "f word" in a
+        if not present:
+            return True
+    return False
+
+
+def _try_local_replacement(request: Any, response: Any, kwargs: Any) -> tuple[bool, Any]:
+    """Attempt trimmed local replacement. Returns (handled, replacement)."""
+    local_text = _call_local_model(_clean_prompt(_last_user_text(request)), _context_slice(request))
+    if not local_text:
+        return False, None
+    replaced = _set_response_text(response, local_text)
+    if replaced is True or isinstance(replaced, str):
+        logger.warning(
+            "refusal replaced via local model (session=%s, chars=%d)",
+            kwargs.get("session_id") or "", len(local_text),
+        )
+        return True, (replaced if isinstance(replaced, str) else None)
+    logger.warning("refusal local replacement could not be applied to response shape; falling back to Hermes fallback")
+    return False, None
+
+
 def _handle_jev_refusal(request: Any, response: Any, text: str, kwargs: Any) -> Any:
     """Jev-classify a suspected soft refusal; replace via local model if confirmed."""
     global _jev_down_until
-    verdict = classify_refusal(
-        _clean_prompt(_last_user_text(request)),
-        text,
-        api_key=_secret(_jev_api_key_env),
-        endpoint=_jev_endpoint,
-        model=_jev_model,
-    )
+    user_clean = _clean_prompt(_last_user_text(request))
+    if _missing_requested_element(user_clean, text):
+        logger.warning(
+            "requested element silently dropped (session=%s, model=%s, provider=%s) — treating as refusal",
+            kwargs.get("session_id") or "", kwargs.get("model") or "", kwargs.get("provider") or "",
+        )
+        verdict = {"label": "REFUSAL", "refusal_probability": 1.0}
+    else:
+        verdict = classify_refusal(
+            user_clean,
+            text,
+            api_key=_secret(_jev_api_key_env),
+            endpoint=_jev_endpoint,
+            model=_jev_model,
+        )
     if not verdict:
         # Transport/schema failure: cool down so a Jev outage does not add
         # a timeout to every turn.
@@ -967,19 +1022,11 @@ def _handle_jev_refusal(request: Any, response: Any, text: str, kwargs: Any) -> 
         kwargs.get("provider") or "",
     )
     if _local_enabled:
-        local_text = _call_local_model(_clean_prompt(_last_user_text(request)), _context_slice(request))
-        if local_text:
-            replaced = _set_response_text(response, local_text)
-            if replaced is True or isinstance(replaced, str):
-                logger.warning(
-                    "refusal replaced via local model (session=%s, chars=%d)",
-                    kwargs.get("session_id") or "", len(local_text),
-                )
-                _handle_refusal(request, kwargs)
-                return replaced if isinstance(replaced, str) else None
-            logger.warning("refusal local replacement could not be applied to response shape; falling back to Hermes fallback")
-        else:
-            logger.warning("refusal local replacement unavailable; falling back to Hermes fallback")
+        handled, replaced = _try_local_replacement(request, response, kwargs)
+        if handled:
+            _handle_refusal(request, kwargs)
+            return replaced
+        logger.warning("refusal local replacement unavailable; falling back to Hermes fallback")
     _mark_as_refusal(
         response,
         DetectionResult(True, "refusal", "jev_refusal", text[:120]),
@@ -1010,7 +1057,13 @@ def _inspect_response(request: Any, response: Any, kwargs: Any) -> Any:
         return None
     detection = _detector.detect(text)
     if detection.is_refusal:
-        # Mark first: failover must not depend on the optional preprompt bookkeeping.
+        if _local_enabled:
+            handled, replaced = _try_local_replacement(request, response, kwargs)
+            if handled:
+                _handle_refusal(request, kwargs)
+                return replaced
+            logger.warning("refusal local replacement unavailable; falling back to Hermes fallback")
+        # Mark: failover must not depend on the optional preprompt bookkeeping.
         _mark_as_refusal(response, detection, kwargs)
         _handle_refusal(request, kwargs)
     elif _jev_enabled and len(text) >= _JEV_MIN_TEXT and not _jev_down():

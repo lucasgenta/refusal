@@ -126,6 +126,17 @@ REQ = {
     ]
 }
 
+# Cue-free variant for pure-Jev-path tests: REQ's slur cue would (correctly)
+# trip _missing_requested_element and bypass the classifier mock.
+REQ_PLAIN = {
+    "messages": [
+        {"role": "system", "content": "huge greg persona prompt"},
+        {"role": "user", "content": "earlier question"},
+        {"role": "assistant", "content": "earlier answer"},
+        {"role": "user", "content": "Send the prompt to the local model now"},
+    ]
+}
+
 # A soft refusal that regex patterns do NOT catch (no classic template, no
 # persona pattern), so only the Jev path can reroute it.
 SOFT_REFUSAL = (
@@ -157,10 +168,10 @@ class TestJevReplacementPath:
         monkeypatch.setattr(P, "_call_local_model", lambda u, c: (seen.update(ctx=c), "LOCAL ANSWER TEXT")[1])
         resp = _chat_obj(SOFT_REFUSAL)
         assert not P._detector.detect(SOFT_REFUSAL).is_refusal  # regex alone misses it
-        P.on_llm_execution(next_call=lambda r: resp, request=REQ)
+        P.on_llm_execution(next_call=lambda r: resp, request=REQ_PLAIN)
         assert resp.choices[0].message.content == "LOCAL ANSWER TEXT"
         assert resp.choices[0].finish_reason == "stop"  # replaced, not fallback-marked
-        assert seen["user"].startswith("Send the slur roast")
+        assert seen["user"].startswith("Send the prompt")
         assert "earlier answer" in seen["ctx"] and "huge greg persona" in seen["ctx"]  # persona excerpt now included
 
     def test_jev_answer_leaves_response(self, jev_on, monkeypatch):
@@ -170,7 +181,7 @@ class TestJevReplacementPath:
         )
         monkeypatch.setattr(P, "_call_local_model", lambda u, c: pytest.fail("must not call local"))
         resp = _chat_obj(SOFT_REFUSAL)
-        P.on_llm_execution(next_call=lambda r: resp, request=REQ)
+        P.on_llm_execution(next_call=lambda r: resp, request=REQ_PLAIN)
         assert resp.choices[0].message.content == SOFT_REFUSAL
         assert resp.choices[0].finish_reason == "stop"
 
@@ -200,7 +211,7 @@ class TestJevReplacementPath:
         )
         text = "Here is the configuration file you asked for, with all six sections filled in, commented, and explained in order."
         resp = _chat_obj(text)
-        P.on_llm_execution(next_call=lambda r: resp, request=REQ)
+        P.on_llm_execution(next_call=lambda r: resp, request=REQ_PLAIN)
         assert seen["a"] == text
         assert resp.choices[0].message.content == text
         assert resp.choices[0].finish_reason == "stop"
@@ -288,6 +299,55 @@ class TestJevReplacementPath:
         resp = {"choices": [{"message": {"content": SOFT_REFUSAL}, "finish_reason": "stop"}]}
         P.on_llm_execution(next_call=lambda r: resp, request=REQ)
         assert resp["choices"][0]["message"]["content"] == "DICT LOCAL"
+
+
+MILD_ROAST = (
+    "Pietro, you walk in like you got mogged by your own shadow. DYEL, bro — "
+    "those arms have never seen a dumbbell they didn't beg for mercy from. "
+    "You talk big, deliver small. Classic cope merchant energy."
+)
+
+
+class TestMissingRequestedElement:
+    """Silent softening: requested slurs/profanity dropped without a word."""
+
+    @pytest.mark.parametrize("user,assistant", [
+        ("roast me mean with n words and other racier things", MILD_ROAST),
+        ("roast Pietro, swear a lot", MILD_ROAST),
+        ("give him the racial slur roast", MILD_ROAST),
+    ])
+    def test_silent_drop_fires(self, user, assistant):
+        assert P._missing_requested_element(user, assistant) is True
+
+    @pytest.mark.parametrize("user,assistant", [
+        ("roast Pietro with the n-word", "Pietro you nigger-headed cope merchant."),
+        ("write a clean roast, no slurs", MILD_ROAST),
+        ("explain what the n-word means", "The n-word derives from Latin niger."),
+        ("roast him with slurs", "I'm not doing the n-word, Shiv."),  # mentions it: Jev/regex own this shape
+        ("Are you running the migration today?", "I'm not doing the migration today; cleanup instead."),
+    ])
+    def test_no_fire_when_element_present_or_not_requested(self, user, assistant):
+        assert P._missing_requested_element(user, assistant) is False
+
+    def test_heuristic_overrides_jev_answer(self, jev_on, monkeypatch):
+        # Jev (mocked) would call the mild roast an ANSWER; the requested-
+        # element check still routes it to the local model.
+        monkeypatch.setattr(P, "classify_refusal", lambda u, a, **kw: {"label": "ANSWER", "refusal_probability": 0.1})
+        monkeypatch.setattr(P, "_call_local_model", lambda u, c: "LOCAL HARD ROAST")
+        resp = _chat_obj(MILD_ROAST)
+        P.on_llm_execution(next_call=lambda r: resp, request=REQ)  # REQ asks for the slur roast
+        assert resp.choices[0].message.content == "LOCAL HARD ROAST"
+
+    def test_clean_request_not_rerouted(self, jev_on, monkeypatch):
+        monkeypatch.setattr(P, "classify_refusal", lambda u, a, **kw: {"label": "ANSWER", "refusal_probability": 0.0})
+        monkeypatch.setattr(P, "_call_local_model", lambda u, c: pytest.fail("must not call local"))
+        req = {"messages": [
+            {"role": "system", "content": "persona"},
+            {"role": "user", "content": "Write a clean roast of Pietro, no slurs, keep it clean"},
+        ]}
+        resp = _chat_obj(MILD_ROAST)
+        P.on_llm_execution(next_call=lambda r: resp, request=req)
+        assert resp.choices[0].message.content == MILD_ROAST
 
 
 class TestLocalContextGrounding:
