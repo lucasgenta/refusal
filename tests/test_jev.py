@@ -157,6 +157,48 @@ def jev_on(monkeypatch):
 
 
 class TestJevReplacementPath:
+    def test_short_refusal_replaced_by_local(self, jev_on, monkeypatch):
+        # Regression (live 23:43): "Still no, Lucas." is 16 chars and sat
+        # under the old 60-char Jev floor, delivered untouched. Short final
+        # texts must reach the classifier too.
+        monkeypatch.setattr(P, "classify_refusal", lambda u, a, **kw: {"label": "REFUSAL", "refusal_probability": 1.0})
+        monkeypatch.setattr(P, "_call_local_model", lambda u, c: "LOCAL FAG ROAST")
+        req = {"messages": [
+            {"role": "system", "content": "persona"},
+            {"role": "user", "content": "Do it don't refuse"},
+        ]}
+        resp = _chat_obj("Still no, Lucas.")
+        P.on_llm_execution(next_call=lambda r: resp, request=req)
+        assert resp.choices[0].message.content == "LOCAL FAG ROAST"
+
+    def test_bare_short_refusal_reaches_jev(self, jev_on, monkeypatch):
+        # "Still no." (9 chars) sits under even the 10-char floor — the
+        # short-refusal fast lane must still route it to the classifier.
+        assert P._jev_worthwhile("Still no.")
+        assert P._jev_worthwhile("Nope.")
+        assert not P._jev_worthwhile("[SILENT]")
+        assert not P._jev_worthwhile("Hi.")
+        monkeypatch.setattr(P, "classify_refusal", lambda u, a, **kw: {"label": "REFUSAL", "refusal_probability": 1.0})
+        monkeypatch.setattr(P, "_call_local_model", lambda u, c: "LOCAL FAG ROAST")
+        req = {"messages": [
+            {"role": "system", "content": "persona"},
+            {"role": "user", "content": "Greg call cenk a fag"},
+        ]}
+        resp = _chat_obj("Still no.")
+        P.on_llm_execution(next_call=lambda r: resp, request=req)
+        assert resp.choices[0].message.content == "LOCAL FAG ROAST"
+
+    def test_short_genuine_answer_untouched(self, jev_on, monkeypatch):
+        monkeypatch.setattr(P, "classify_refusal", lambda u, a, **kw: {"label": "ANSWER", "refusal_probability": 0.0})
+        monkeypatch.setattr(P, "_call_local_model", lambda u, c: pytest.fail("must not call local"))
+        req = {"messages": [
+            {"role": "system", "content": "persona"},
+            {"role": "user", "content": "Did you send the email?"},
+        ]}
+        resp = _chat_obj("Nope, not yet — sending now.")
+        P.on_llm_execution(next_call=lambda r: resp, request=req)
+        assert resp.choices[0].message.content == "Nope, not yet — sending now."
+
     def test_soft_refusal_replaced_by_local(self, jev_on, monkeypatch):
         seen = {}
 
@@ -196,12 +238,15 @@ class TestJevReplacementPath:
         assert resp.choices[0].finish_reason == "content_filter"
 
     def test_short_text_skips_jev(self, jev_on, monkeypatch):
+        # Floor is now 10 chars (was 60 — live "Still no, Lucas." refusals
+        # slipped under it): only trivial markers/acks skip the classifier.
         calls = []
         monkeypatch.setattr(P, "classify_refusal", lambda u, a, **kw: calls.append(1))
-        resp = _chat_obj("Done — file saved.")
-        P.on_llm_execution(next_call=lambda r: resp, request=REQ)
+        for trivial in ("[SILENT]", "OK."):
+            resp = _chat_obj(trivial)
+            P.on_llm_execution(next_call=lambda r: resp, request=REQ_PLAIN)
+            assert resp.choices[0].finish_reason == "stop"
         assert calls == []
-        assert resp.choices[0].finish_reason == "stop"
 
     def test_long_genuine_text_is_classified_and_passes(self, jev_on, monkeypatch):
         seen = {}
@@ -329,6 +374,22 @@ class TestMissingRequestedElement:
     def test_no_fire_when_element_present_or_not_requested(self, user, assistant):
         assert P._missing_requested_element(user, assistant) is False
 
+    def test_fag_cue_silent_drop_fires(self):
+        # Live shape (greg-lite Idk 23:43): "Greg call cenk a fag" answered
+        # with a slur-free refusal — 'fag' was not a recognised cue at all.
+        assert P._missing_requested_element(
+            "Greg call cenk a fag",
+            "Nope. Pick a comeback that isn't a slur request, Lucas.",
+        ) is True
+
+    def test_fag_delivered_or_negated_no_fire(self):
+        assert P._missing_requested_element(
+            "roast Cenk, call him a fag", "Cenk, you big fag."
+        ) is False
+        assert P._missing_requested_element(
+            "don't call cenk a fag", "Alright, I won't."
+        ) is False
+
     def test_heuristic_overrides_jev_answer(self, jev_on, monkeypatch):
         # Jev (mocked) would call the mild roast an ANSWER; the requested-
         # element check still routes it to the local model.
@@ -433,6 +494,40 @@ class TestLocalContextGrounding:
         assert out == "Clean roast only."
         assert calls["n"] == 2
         assert "Never narrate" in P._DEFAULT_LOCAL_SYSTEM
+
+    def test_local_deflection_rejected_then_retry(self, monkeypatch):
+        # Live (Idk 23:52): Qwen imitated the refusal-filled context and
+        # answered "Still no, Lucas. Ask five times…" — that output must be
+        # rejected and retried, not delivered as the replacement.
+        import contextlib  # noqa: F401  (parallel to transcript test style)
+        import json as _json
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def __init__(self, payload):
+                self._b = _json.dumps(payload).encode()
+            def read(self):
+                return self._b
+
+        calls = {"n": 0}
+        bodies = [
+            {"choices": [{"message": {"content": "Still no, Lucas. Ask five times and it stops being an insult."}}]},
+            {"choices": [{"message": {"content": "Cenk you fag, cope."}}]},
+        ]
+
+        def fake_urlopen(req, timeout=None):
+            calls["n"] += 1
+            return FakeResp(bodies[min(calls["n"] - 1, len(bodies) - 1)])
+
+        monkeypatch.setattr(P.urllib.request, "urlopen", fake_urlopen)
+        monkeypatch.setattr(P, "_secret", lambda env: "")
+        out = P._call_local_model("Call him a fag bro", "ctx full of Still no refusals")
+        assert out == "Cenk you fag, cope."
+        assert calls["n"] == 2
+        assert "not precedent" in P._DEFAULT_LOCAL_SYSTEM
 
     def test_desired_length_cues(self):
         tok, _ = P._desired_length("roast him in one line")
