@@ -320,7 +320,9 @@ class TestSessionLifecycle:
         ctx.get_config.side_effect = lambda key, default=None: values.get(key, default)
         plugin.register(ctx)
         hooks = {c.args[0] for c in ctx.register_hook.call_args_list}
-        assert hooks == {"on_session_finalize", "on_session_reset", "on_session_delete", "post_compaction"}
+        # LOCAL PATCH (2026-12-13): on_session_delete/post_compaction do not
+        # exist in Hermes 0.22.0 (unknown-hook errors), so only these two.
+        assert hooks == {"on_session_finalize", "on_session_reset"}
         assert plugin._texts == ("one", "two")
         ctx.get_config.side_effect = None
         ctx.get_config.return_value = MagicMock()  # not a string -> feature off

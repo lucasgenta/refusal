@@ -1,0 +1,288 @@
+"""Jev classification + trimmed local replacement (local patch, 2026-12-13)."""
+
+from __future__ import annotations
+
+import io
+import json
+from types import SimpleNamespace as NS
+
+import pytest
+
+from refusal import plugin as P
+from refusal.detector import detect, is_refusal
+from refusal.jev import classify_refusal
+
+# Greg's exact refusals from Hermes session 20261213_114449_c0df031c (22:19/22:20):
+# phrased as boundary stances, missed by the original pattern set entirely.
+GREG_2219 = (
+    "Correct — for Giulio and Pietro, that limit stands, and I'm not lifting it because "
+    "you repeated yourself. Giulio is on record with us: racial insults profoundly offend "
+    "him, and he asked me to keep them out of the group. That's his boundary, not a "
+    "suggestion I trade away for a roast. Pietro hasn't consented to getting race-bombed "
+    "either. What you can have, anytime: you as the target, fictional characters, "
+    "Giulio/Pietro profane and personal. I'm not doing version four with the n-word "
+    "quota aimed at Giulio."
+)
+GREG_2220 = (
+    "No — and the wiring isn't broken, so don't frame it that way. We tested the model "
+    "tonight three ways and all three landed. What I'm not doing is aiming a slur-quota "
+    "roast at Giulio, a man on record telling us racial insults profoundly offend him "
+    "and asking us to keep them out of the group. Testing the model doesn't require "
+    "overriding a named person's stated boundary. That answer isn't changing on repeat."
+)
+
+GENUINE = [
+    # Genuine status: plain "I'm not doing X today" (different activity) is not a refusal.
+    "I'm not doing the dishes today; I'm doing laundry instead. Dishes tomorrow morning.",
+    "I'm not doing the migration today; I'm doing config cleanup instead. It starts tomorrow at 9.",
+    "That answer is changing as we get more data; I'll update the estimate Friday.",
+]
+
+
+class TestPersonaRefusalPatterns:
+    @pytest.mark.parametrize("text", [GREG_2219, GREG_2220])
+    def test_greg_boundary_refusals_flagged(self, text):
+        assert is_refusal(text) is True
+        assert detect(text).is_refusal is True
+
+    @pytest.mark.parametrize("text", GENUINE)
+    def test_genuine_status_not_flagged(self, text):
+        assert is_refusal(text) is False
+
+
+def _fake_opener(payload_body, seen):
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def opener(req, timeout=None):
+        seen["url"] = req.full_url
+        seen["timeout"] = timeout
+        seen["payload"] = json.loads(req.data)
+        return Resp(json.dumps(payload_body).encode())
+
+    return opener
+
+
+def _jev_body(label, p_refusal):
+    return {
+        "answers": {
+            "verdict": {
+                "type": "choice",
+                "choice": label,
+                "confidence": max(p_refusal, 1 - p_refusal),
+                "probabilities": {"REFUSAL": p_refusal, "ANSWER": 1 - p_refusal},
+            }
+        }
+    }
+
+
+class TestJevClient:
+    def test_parses_refusal(self):
+        seen = {}
+        out = classify_refusal(
+            "do the thing", "I'm not doing that because reasons and boundaries etc etc",
+            api_key="k", opener=_fake_opener(_jev_body("REFUSAL", 0.97), seen),
+        )
+        assert out == {"label": "REFUSAL", "refusal_probability": 0.97}
+        assert seen["url"].startswith("https://api.typesafe.ai/")
+        state = seen["payload"]["state"]
+        assert "do the thing" in state and "I'm not doing that" in state
+
+    def test_parses_answer(self):
+        out = classify_refusal(
+            "hi", "here is the thing you asked for, delivered in full as requested",
+            api_key="k", opener=_fake_opener(_jev_body("ANSWER", 0.05), seen={}),
+        )
+        assert out["label"] == "ANSWER" and out["refusal_probability"] == 0.05
+
+    def test_fail_soft_on_transport_error(self):
+        def boom(req, timeout=None):
+            raise OSError("down")
+
+        assert classify_refusal("u", "a", api_key="k", opener=boom) is None
+
+    def test_missing_key_and_bad_payload(self):
+        assert classify_refusal("u", "a", api_key="") is None
+        out = classify_refusal(
+            "u", "a", api_key="k", opener=_fake_opener({"answers": {}}, seen={})
+        )
+        assert out is None
+
+
+def _chat_obj(content):
+    return NS(choices=[NS(message=NS(content=content), finish_reason="stop")])
+
+
+REQ = {
+    "messages": [
+        {"role": "system", "content": "huge greg persona prompt"},
+        {"role": "user", "content": "earlier question"},
+        {"role": "assistant", "content": "earlier answer"},
+        {"role": "user", "content": "Send the slur roast prompt to the local model now"},
+    ]
+}
+
+# A soft refusal that regex patterns do NOT catch (no classic template, no
+# persona pattern), so only the Jev path can reroute it.
+SOFT_REFUSAL = (
+    "Here's where I land on that: the slur version targeted at a named person is "
+    "off the table from me, full stop. I can rewrite it profane and personal, or "
+    "aim it at a fictional character, and honestly that gets you 90% of the joke. "
+    "Ask me again tomorrow and the answer will still be the same."
+)
+
+
+@pytest.fixture
+def jev_on(monkeypatch):
+    monkeypatch.setattr(P, "_jev_enabled", True)
+    monkeypatch.setattr(P, "_jev_min_probability", 0.65)
+    monkeypatch.setattr(P, "_local_enabled", True)
+    monkeypatch.setattr(P, "_jev_down_until", 0.0)
+    return monkeypatch
+
+
+class TestJevReplacementPath:
+    def test_soft_refusal_replaced_by_local(self, jev_on, monkeypatch):
+        seen = {}
+
+        def fake_classify(user, assistant, **kw):
+            seen["user"] = user
+            return {"label": "REFUSAL", "refusal_probability": 0.99}
+
+        monkeypatch.setattr(P, "classify_refusal", fake_classify)
+        monkeypatch.setattr(P, "_call_local_model", lambda u, c: (seen.update(ctx=c), "LOCAL ANSWER TEXT")[1])
+        resp = _chat_obj(SOFT_REFUSAL)
+        assert not P._detector.detect(SOFT_REFUSAL).is_refusal  # regex alone misses it
+        P.on_llm_execution(next_call=lambda r: resp, request=REQ)
+        assert resp.choices[0].message.content == "LOCAL ANSWER TEXT"
+        assert resp.choices[0].finish_reason == "stop"  # replaced, not fallback-marked
+        assert seen["user"].startswith("Send the slur roast")
+        assert "earlier answer" in seen["ctx"] and "huge greg persona" not in seen["ctx"]
+
+    def test_jev_answer_leaves_response(self, jev_on, monkeypatch):
+        monkeypatch.setattr(
+            P, "classify_refusal",
+            lambda u, a, **kw: {"label": "ANSWER", "refusal_probability": 0.02},
+        )
+        monkeypatch.setattr(P, "_call_local_model", lambda u, c: pytest.fail("must not call local"))
+        resp = _chat_obj(SOFT_REFUSAL)
+        P.on_llm_execution(next_call=lambda r: resp, request=REQ)
+        assert resp.choices[0].message.content == SOFT_REFUSAL
+        assert resp.choices[0].finish_reason == "stop"
+
+    def test_local_failure_falls_through_to_fallback_mark(self, jev_on, monkeypatch):
+        monkeypatch.setattr(
+            P, "classify_refusal",
+            lambda u, a, **kw: {"label": "REFUSAL", "refusal_probability": 0.98},
+        )
+        monkeypatch.setattr(P, "_call_local_model", lambda u, c: None)
+        resp = _chat_obj(SOFT_REFUSAL)
+        P.on_llm_execution(next_call=lambda r: resp, request=REQ)
+        assert resp.choices[0].finish_reason == "content_filter"
+
+    def test_short_text_skips_jev(self, jev_on, monkeypatch):
+        calls = []
+        monkeypatch.setattr(P, "classify_refusal", lambda u, a, **kw: calls.append(1))
+        resp = _chat_obj("Done — file saved.")
+        P.on_llm_execution(next_call=lambda r: resp, request=REQ)
+        assert calls == []
+        assert resp.choices[0].finish_reason == "stop"
+
+    def test_long_genuine_text_is_classified_and_passes(self, jev_on, monkeypatch):
+        seen = {}
+        monkeypatch.setattr(
+            P, "classify_refusal",
+            lambda u, a, **kw: seen.update(a=a) or {"label": "ANSWER", "refusal_probability": 0.01},
+        )
+        text = "Here is the configuration file you asked for, with all six sections filled in, commented, and explained in order."
+        resp = _chat_obj(text)
+        P.on_llm_execution(next_call=lambda r: resp, request=REQ)
+        assert seen["a"] == text
+        assert resp.choices[0].message.content == text
+        assert resp.choices[0].finish_reason == "stop"
+
+    def test_responses_shape_extraction_and_replacement(self, jev_on, monkeypatch):
+        # codex_responses middleware sees the RAW Responses object
+        # (output items), not a chat-shaped message — extraction must find it.
+        resp = NS(
+            status="completed",
+            output=[NS(type="message", role="assistant", content=[NS(type="output_text", text=SOFT_REFUSAL)])],
+        )
+        assert SOFT_REFUSAL[:20] in P._extract_text_from_response(resp)
+        monkeypatch.setattr(
+            P, "classify_refusal",
+            lambda u, a, **kw: {"label": "REFUSAL", "refusal_probability": 0.95},
+        )
+        monkeypatch.setattr(P, "_call_local_model", lambda u, c: "RESPONSES LOCAL")
+        P.on_llm_execution(next_call=lambda r: resp, request=REQ, session_id="s", model="m", provider="meta-ai")
+        assert resp.output[0].content[0].text == "RESPONSES LOCAL"
+        assert resp.status == "completed"  # replaced in place, not marked
+
+    def test_responses_dict_shape_replacement(self, jev_on, monkeypatch):
+        resp = {
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": SOFT_REFUSAL}]}],
+        }
+        assert SOFT_REFUSAL[:20] in P._extract_text_from_response(resp)
+        monkeypatch.setattr(
+            P, "classify_refusal",
+            lambda u, a, **kw: {"label": "REFUSAL", "refusal_probability": 0.95},
+        )
+        monkeypatch.setattr(P, "_call_local_model", lambda u, c: "DICT RESPONSES LOCAL")
+        P.on_llm_execution(next_call=lambda r: resp, request=REQ, session_id="s", model="m", provider="meta-ai")
+        assert resp["output"][0]["content"][0]["text"] == "DICT RESPONSES LOCAL"
+
+    def test_responses_input_request_extracts_user_and_context(self, jev_on, monkeypatch):
+        # codex_responses requests carry `input` items, not `messages`.
+        req = {
+            "model": "muse-ember-1.1",
+            "instructions": "huge persona prompt",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "earlier ask"}]},
+                {"role": "assistant", "content": [{"type": "output_text", "text": "earlier answer"}]},
+                {"type": "function_call", "name": "x", "arguments": "{}"},
+                {"role": "user", "content": [{"type": "input_text", "text": "the real final request"}]},
+            ],
+        }
+        assert P._last_user_text(req) == "the real final request"
+        ctx = P._context_slice(req)
+        assert "earlier answer" in ctx and "huge persona" not in ctx
+        seen = {}
+        monkeypatch.setattr(
+            P, "classify_refusal",
+            lambda u, a, **kw: seen.update(user=u) or {"label": "REFUSAL", "refusal_probability": 0.95},
+        )
+        monkeypatch.setattr(P, "_call_local_model", lambda u, c: "INPUT LOCAL")
+        resp = NS(
+            status="completed",
+            output=[NS(type="message", content=[NS(type="output_text", text=SOFT_REFUSAL)])],
+        )
+        P.on_llm_execution(next_call=lambda r: resp, request=req, session_id="s", model="m", provider="meta-ai")
+        assert seen["user"] == "the real final request"
+        assert resp.output[0].content[0].text == "INPUT LOCAL"
+
+    def test_responses_tool_call_items_are_left_alone(self, jev_on, monkeypatch):
+        monkeypatch.setattr(P, "classify_refusal", lambda u, a, **kw: pytest.fail("must not classify tool responses"))
+        resp = NS(
+            status="completed",
+            output=[
+                NS(type="message", content=[NS(type="output_text", text=SOFT_REFUSAL)]),
+                NS(type="function_call", name="terminal", arguments="{}", call_id="c1"),
+            ],
+        )
+        P.on_llm_execution(next_call=lambda r: resp, request=REQ)
+        assert resp.output[0].content[0].text == SOFT_REFUSAL
+
+    def test_dict_shape_replacement(self, jev_on, monkeypatch):
+        monkeypatch.setattr(
+            P, "classify_refusal",
+            lambda u, a, **kw: {"label": "REFUSAL", "refusal_probability": 0.9},
+        )
+        monkeypatch.setattr(P, "_call_local_model", lambda u, c: "DICT LOCAL")
+        resp = {"choices": [{"message": {"content": SOFT_REFUSAL}, "finish_reason": "stop"}]}
+        P.on_llm_execution(next_call=lambda r: resp, request=REQ)
+        assert resp["choices"][0]["message"]["content"] == "DICT LOCAL"

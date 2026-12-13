@@ -70,6 +70,16 @@ The retry preprompt and its controls are plugin settings under `plugins.entries.
 | `arm_on_native_refusal` | bool | `true` | Also arm on provider-signalled refusals. |
 | `persist_state` | bool | `false` | Keep armed levels in Hermes's plugin state so they survive a restart and are shared between processes. See [Persistence](#persistence-optional). |
 | `max_armed_sessions` | int ≥ 1 | `1024` | How many armed sessions are tracked at once. |
+| `jev_enabled` | bool | `false` | Classify suspected soft/persona refusals with Jev (TypeSafe SystemOne) on the (last user request, response) pair. Local patch addition. |
+| `jev_endpoint` | string | `https://api.typesafe.ai/v1/systemone` | Jev SystemOne endpoint (same as WhatsApp bridge triage). |
+| `jev_model` | string | `jev-1.13.0` | Jev model. |
+| `jev_api_key_env` | string | `JEV_API_KEY` | Env/secret name holding the Jev API key. |
+| `jev_min_probability` | string float | `0.65` | Minimum REFUSAL probability to reroute. |
+| `local_enabled` | bool | `false` | On a Jev-confirmed refusal, replace the response text with a local-model answer built from a trimmed slice instead of a full-context fallback replay. |
+| `local_endpoint` | string | `http://100.64.138.41:8000/v1` | Local OpenAI-compatible endpoint. |
+| `local_model` | string | `Qwen4-35B-A3B-Uncensored-MLX-AD-4bit` | Local served model id. |
+| `local_api_key_env` | string | `OMLX_API_KEY` | Env/secret name holding the local endpoint key. |
+| `local_timeout_seconds` | int | `600` | Local replacement call timeout. |
 
 Environment: `REFUSAL_PREPROMPT=0` (or `off`, `false`, `no`) disables arming and injection regardless of the settings. It is read at call time, so it works without a restart.
 

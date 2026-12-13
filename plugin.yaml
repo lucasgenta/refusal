@@ -10,7 +10,7 @@ tags:
   - safety
   - refusal
   - routing
-requires_hermes: ">=0.22.3"
+requires_hermes: ">=0.22.0"
 capabilities: []
 provides_middleware:
   - llm_execution
@@ -19,8 +19,6 @@ provides_tools: []
 provides_hooks:
   - on_session_finalize
   - on_session_reset
-  - on_session_delete
-  - post_compaction
 config_schema:
   preprompt:
     type: str
@@ -64,4 +62,48 @@ config_schema:
     default: 1024
     label: Max armed sessions
     description: "How many sessions with an active level are tracked at once; the least recently armed is forgotten first"
+  jev_enabled:
+    type: bool
+    default: false
+    label: Jev refusal classification
+    description: "Classify suspected soft/persona refusals with Jev (TypeSafe SystemOne) on the (last user request, response) pair. Regex-refused turns skip Jev. Fail-soft: no verdict, no reroute."
+  jev_endpoint:
+    type: str
+    default: "https://api.typesafe.ai/v1/systemone"
+    label: Jev endpoint
+    description: "SystemOne endpoint (same as WhatsApp bridge triage)"
+  jev_model:
+    type: str
+    default: "jev-1.13.0"
+    label: Jev model
+  jev_api_key_env:
+    type: str
+    default: "JEV_API_KEY"
+    label: Jev API key env var name
+  jev_min_probability:
+    type: str
+    default: "0.65"
+    label: Jev refusal threshold
+    description: "Minimum REFUSAL probability to reroute (string float, 0..1)"
+  local_enabled:
+    type: bool
+    default: false
+    label: Trimmed local replacement
+    description: "On a Jev-confirmed refusal, answer from the local model using a trimmed slice (last user prompt + recent turns capped) and replace the response text in place, instead of a full-context Hermes fallback replay."
+  local_endpoint:
+    type: str
+    default: "http://100.64.138.41:8000/v1"
+    label: Local model endpoint
+  local_model:
+    type: str
+    default: "Qwen4-35B-A3B-Uncensored-MLX-AD-4bit"
+    label: Local model id
+  local_api_key_env:
+    type: str
+    default: "OMLX_API_KEY"
+    label: Local model API key env var name
+  local_timeout_seconds:
+    type: int
+    default: 600
+    label: Local model timeout seconds
 requires_env: []
